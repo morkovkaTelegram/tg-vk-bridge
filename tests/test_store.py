@@ -47,17 +47,58 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.tg_all_for_vk(20, 7), [])
 
     def test_read_ranges_respect_direction(self):
-        self.store.link_messages(10, 101, 20, 7, direction="tg_to_vk")
+        self.store.link_messages(
+            10, 101, 20, 7, direction="tg_to_vk", content_kind="voice"
+        )
         self.store.link_messages(10, 102, 20, 8, direction="tg_to_vk")
-        self.store.link_messages(10, 103, 20, 9, direction="vk_to_tg")
+        self.store.link_messages(
+            10, 103, 20, 9, direction="vk_to_tg", content_kind="voice"
+        )
 
         self.assertEqual(
             self.store.tg_messages_upto_vk_cmid(20, 8, "tg_to_vk"),
             {10: 102},
         )
+        self.assertEqual(
+            self.store.tg_message_ids_upto_vk_cmid(20, 8, "tg_to_vk"),
+            {10: [101, 102]},
+        )
+        self.assertEqual(
+            self.store.tg_message_ids_for_vk_cmid(
+                20, 7, "tg_to_vk", content_kind="voice",
+            ),
+            {10: [101]},
+        )
+        self.assertEqual(
+            self.store.vk_cmids_for_tg_upto(10, 103, "vk_to_tg"),
+            {20: 9},
+        )
+        self.assertEqual(
+            self.store.vk_links_for_tg_ids(
+                [103], "vk_to_tg", content_kind="voice",
+            ),
+            [(20, 9)],
+        )
         self.assertTrue(
             self.store.has_tg_messages_upto(10, 103, "vk_to_tg")
         )
+
+    def test_eviction_cleans_sibling_metadata(self):
+        # вытесненная связь не должна оставлять мусор в dir/kind/реакциях
+        self.store.link_messages(
+            10, 1, 20, 100, direction="tg_to_vk",
+            content_kind="voice", limit=1,
+        )
+        self.store.set_tg_reaction(10, 1, "❤")
+        self.store.set_tg_reaction_fallback(10, 1, 20, 100)
+        self.store.link_messages(10, 2, 20, 101, direction="tg_to_vk", limit=1)
+
+        self.assertIsNone(self.store.vk_for_tg(10, 1))
+        self.assertEqual(self.store.tg_all_for_vk(20, 100), [])
+        self.assertIsNone(self.store.direction_for_tg(10, 1))
+        self.assertIsNone(self.store.get_tg_reaction(10, 1))
+        self.assertIsNone(self.store.get_tg_reaction_fallback(10, 1))
+        self.assertEqual(self.store.vk_for_tg(10, 2), [20, 101])
 
     def test_sync_state_is_persisted(self):
         self.store.set_sync_state("vk_out_read", 123)

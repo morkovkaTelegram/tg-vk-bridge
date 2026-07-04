@@ -28,11 +28,22 @@ from telethon.tl.types import (
     DocumentAttributeCustomEmoji,
     SendMessageTypingAction, SendMessageRecordAudioAction,
     SendMessageRecordRoundAction, SendMessageCancelAction,
+    UpdateReadMessagesContents, UpdateChannelReadMessagesContents,
+    PeerChannel,
 )
 from telethon.tl.functions.messages import (
     SendReactionRequest, SetTypingRequest, GetUnreadReactionsRequest,
     GetCustomEmojiDocumentsRequest,
+    ReadMessageContentsRequest,
 )
+from telethon.tl.functions.channels import (
+    ReadMessageContentsRequest as ReadChannelMessageContentsRequest,
+)
+
+try:
+    from telethon.tl.functions.messages import ReadReactionsRequest
+except ImportError:
+    ReadReactionsRequest = None
 
 import config
 import reactions
@@ -178,6 +189,7 @@ async def _forward_tg_messages(event, messages):
                     store.link_messages(
                         peer, msg.id, config.VK_OWNER_ID, cmid,
                         direction="tg_to_vk",
+                        content_kind="voice" if msg.voice else None,
                     )
         except Exception as e:
             log.warning("Не смог получить cmid: %s", e)
@@ -255,7 +267,14 @@ async def _upload_tg_media_to_vk(msg, path: str):
         if msg.photo:
             return await vk.upload_photo(peer, path)
         if msg.voice:  # голосовое (ogg/opus) -> голосовое в VK
-            return await vk.upload_doc(peer, path, doc_type="audio_message")
+            try:
+                return await vk.upload_doc(peer, path, doc_type="audio_message")
+            except Exception as e:
+                log.warning(
+                    "VK voice upload as audio_message failed, retrying as doc: %s",
+                    e,
+                )
+                return await vk.upload_doc(peer, path, doc_type="doc")
         # видео, кружки, гифки, документы, аудио, стикеры -> документ
         return await vk.upload_doc(peer, path, doc_type="doc")
     except Exception as e:
@@ -331,6 +350,8 @@ async def _resolve_custom_emoji(document_id) -> str:
 async def _process_tg_reaction_update(update):
     chat_id = utils.get_peer_id(update.peer)
     await _sync_tg_reaction(chat_id, update.msg_id, update.reactions)
+    entity = await _tg_entity(chat_id)
+    await _mark_tg_reactions_read(entity, [update.msg_id])
 
 
 async def _sync_tg_reaction(chat_id, msg_id, message_reactions):
@@ -439,6 +460,9 @@ async def reaction_poll_loop():
                         await _sync_tg_reaction(
                             chat, message.id, message.reactions
                         )
+                    await _mark_tg_reactions_read(
+                        entity, getattr(unread, "messages", None) or []
+                    )
                 except FloodWaitError as e:
                     log.info(
                         "TG reaction poll: FloodWait %s секунд, делаю паузу",
@@ -451,6 +475,28 @@ async def reaction_poll_loop():
 
 
 # ================= удаления / read / typing TG -> VK =================
+async def _mark_tg_reactions_read(entity, messages):
+    if not messages:
+        return
+    try:
+        await tg.send_read_acknowledge(entity, clear_reactions=True)
+        return
+    except TypeError as e:
+        log.debug(
+            "TG clear reactions via send_read_acknowledge unsupported: %s", e
+        )
+    except Exception as e:
+        log.warning("TG clear reactions via read acknowledge failed: %s", e)
+
+    if not ReadReactionsRequest:
+        log.warning("TG read reactions sync skipped: unsupported Telethon")
+        return
+    try:
+        await tg(ReadReactionsRequest(peer=entity))
+    except Exception as e:
+        log.warning("TG read reactions sync failed: %s", e)
+
+
 @tg.on(events.MessageDeleted)
 async def on_tg_deleted(event):
     try:
@@ -475,10 +521,32 @@ async def on_tg_read(event):
     if not config.SYNC_READS or not event.outbox:
         return
     try:
-        if store.has_tg_messages_upto(event.chat_id, event.max_id, "vk_to_tg"):
-            await vk.mark_as_read(config.VK_OWNER_ID)
+        for vk_peer, vk_cmid in store.vk_cmids_for_tg_upto(
+                event.chat_id, event.max_id, "vk_to_tg").items():
+            await vk.mark_as_read(vk_peer, up_to_cmid=vk_cmid)
     except Exception as e:
         log.warning("TG->VK read sync failed: %s", e)
+
+
+@tg.on(events.Raw(types=(UpdateReadMessagesContents, UpdateChannelReadMessagesContents)))
+async def on_tg_content_read(update):
+    if not config.SYNC_READS:
+        return
+    try:
+        tg_chat = None
+        if isinstance(update, UpdateChannelReadMessagesContents):
+            tg_chat = utils.get_peer_id(PeerChannel(update.channel_id))
+        await _sync_tg_content_read_to_vk(update.messages, tg_chat=tg_chat)
+    except Exception as e:
+        log.warning("TG->VK voice listen sync failed: %s", e)
+
+
+async def _sync_tg_content_read_to_vk(msg_ids, tg_chat=None):
+    links = store.vk_links_for_tg_ids(
+        msg_ids, direction="vk_to_tg", tg_chat=tg_chat, content_kind="voice"
+    )
+    for vk_peer, vk_cmid in links:
+        await vk.mark_as_read(vk_peer, up_to_cmid=vk_cmid)
 
 
 @tg.on(events.UserUpdate)
@@ -523,6 +591,11 @@ async def vk_loop():
                     await _handle_vk_read(upd["object"])
                 elif t == "message_typing_state":
                     await _handle_vk_typing(upd["object"])
+                else:
+                    log.info(
+                        "VK [DIAG] необработанный апдейт type=%s obj=%s",
+                        t, repr(upd.get("object"))[:300],
+                    )
         except Exception as e:
             log.exception("VK poll error: %s", e)
             await asyncio.sleep(3)
@@ -579,6 +652,7 @@ async def _handle_vk_message(m: dict):
             store.link_messages(
                 target, sent.id, config.VK_OWNER_ID, cmid,
                 direction="vk_to_tg",
+                content_kind="voice" if getattr(sent, "voice", False) else None,
             )
 
 
@@ -589,16 +663,20 @@ async def _handle_vk_edit(obj: dict):
         return  # правки самого сообщества (наши же) игнорируем -> нет петли
     peer_id = _vk_message_peer(m)
     cmid = _vk_message_cmid(m)
+    log.info("VK->TG edit event: peer=%s cmid=%s text=%r",
+             peer_id, cmid, (m.get("text") or "")[:40])
     if not cmid:
         return
     link = store.tg_for_vk(peer_id, cmid)
     if not link:
+        log.info("VK->TG edit: нет связи для cmid=%s — сообщение не пересылалось", cmid)
         return
     chat, msg_id = link
     text = m.get("text") or ""
     try:
         entity = await _tg_entity(chat)
         await tg.edit_message(entity, msg_id, text)
+        log.info("VK->TG edit: chat=%s msg=%s <- cmid=%s", chat, msg_id, cmid)
     except Exception as e:
         log.warning("VK->TG edit failed: %s", e)
 
@@ -633,6 +711,8 @@ async def _handle_vk_delete(obj: dict):
     m = obj.get("message", obj)
     peer_id = _vk_message_peer(m)
     cmid = _vk_message_cmid(m)
+    log.info("VK->TG delete event: peer=%s cmid=%s obj=%s",
+             peer_id, cmid, repr(obj)[:300])
     if peer_id != config.VK_OWNER_ID or not cmid:
         return
     links = store.tg_all_for_vk(peer_id, cmid)
@@ -673,12 +753,33 @@ async def _handle_vk_read(obj: dict):
 
 async def _sync_vk_read_cmid(peer_id, cmid):
     try:
+        content_ids = store.tg_message_ids_for_vk_cmid(
+            peer_id, cmid, "tg_to_vk", content_kind="voice"
+        )
         for chat, max_id in store.tg_messages_upto_vk_cmid(
                 peer_id, cmid, "tg_to_vk").items():
             entity = await _tg_entity(chat)
             await tg.send_read_acknowledge(entity, max_id=max_id)
+            await _tg_mark_contents_read(entity, content_ids.get(chat, []))
     except Exception as e:
         log.warning("VK->TG read sync failed: %s", e)
+
+
+async def _tg_mark_contents_read(entity, msg_ids):
+    if not msg_ids:
+        return
+    try:
+        for start in range(0, len(msg_ids), 100):
+            chunk = msg_ids[start:start + 100]
+            if isinstance(entity, InputPeerChannel):
+                await tg(ReadChannelMessageContentsRequest(
+                    channel=entity,
+                    id=chunk,
+                ))
+            else:
+                await tg(ReadMessageContentsRequest(id=chunk))
+    except Exception as e:
+        log.warning("VK->TG voice listen sync failed: %s", e)
 
 
 async def read_poll_loop():

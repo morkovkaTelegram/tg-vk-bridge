@@ -108,9 +108,13 @@ class VK:
             delete_for_all=1,
         )
 
-    async def mark_as_read(self, peer_id: int):
+    async def mark_as_read(self, peer_id: int, up_to_cmid: int = None):
         """Пометить входящие сообщения владельца в диалоге с сообществом прочитанными."""
-        return await self.api("messages.markAsRead", peer_id=peer_id)
+        return await self.api(
+            "messages.markAsRead",
+            peer_id=peer_id,
+            up_to_cmid=up_to_cmid,
+        )
 
     async def get_read_state(self, peer_id: int):
         result = await self.api(
@@ -149,16 +153,32 @@ class VK:
         return items[0] if items else None
 
     # ------------------------- загрузка вложений -------------------------
-    async def _upload_file(self, url: str, field: str, path: str):
+    async def _upload_file(
+            self, url: str, field: str, path: str, filename: str = None):
         with open(path, "rb") as f:
             form = aiohttp.FormData()
-            form.add_field(field, f, filename=os.path.basename(path) or "file")
+            form.add_field(
+                field,
+                f,
+                filename=filename or os.path.basename(path) or "file",
+            )
             async with self.session.post(url, data=form) as r:
                 return await r.json(content_type=None)
+
+    @staticmethod
+    def _require_upload_fields(method: str, data: dict, fields):
+        missing = [field for field in fields if field not in data]
+        if missing:
+            raise VKError(
+                f"{method}: upload server response missing {missing}: {data!r}"
+            )
 
     async def upload_photo(self, peer_id: int, path: str) -> str:
         srv = await self.api("photos.getMessagesUploadServer", peer_id=peer_id)
         up = await self._upload_file(srv["upload_url"], "photo", path)
+        self._require_upload_fields(
+            "photos.getMessagesUploadServer", up, ("photo", "server", "hash")
+        )
         saved = await self.api(
             "photos.saveMessagesPhoto",
             photo=up["photo"], server=up["server"], hash=up["hash"],
@@ -169,7 +189,13 @@ class VK:
     async def upload_doc(self, peer_id: int, path: str, doc_type: str = "doc", title: str = None) -> str:
         # doc_type: "doc" для файлов/видео, "audio_message" для голосовых
         srv = await self.api("docs.getMessagesUploadServer", peer_id=peer_id, type=doc_type)
-        up = await self._upload_file(srv["upload_url"], "file", path)
+        filename = None
+        if doc_type == "audio_message" and not path.lower().endswith(".ogg"):
+            filename = "voice.ogg"
+        up = await self._upload_file(
+            srv["upload_url"], "file", path, filename=filename
+        )
+        self._require_upload_fields("docs.getMessagesUploadServer", up, ("file",))
         saved = await self.api("docs.save", file=up["file"], title=title)
         t = saved["type"]
         obj = saved[t]

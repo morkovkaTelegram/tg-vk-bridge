@@ -18,7 +18,8 @@ class Store:
         self.data = {
             "token_to_peer": {}, "peer_to_token": {}, "last_peer": None, "peer_meta": {},
             "msg_t2v": {}, "msg_v2t": {},
-            "msg_dirs": {}, "tg_reactions": {}, "tg_reaction_fallbacks": {},
+            "msg_dirs": {}, "msg_content_kinds": {},
+            "tg_reactions": {}, "tg_reaction_fallbacks": {},
             "sync_state": {},
         }
         self._load()
@@ -80,7 +81,7 @@ class Store:
         return value
 
     def link_messages(self, tg_chat, tg_msg_id, vk_peer, vk_cmid,
-                      direction=None, limit=4000):
+                      direction=None, limit=4000, content_kind=None):
         """Связать сообщения TG и VK.
 
         Несколько сообщений Telegram (альбом) могут соответствовать одному
@@ -99,10 +100,34 @@ class Store:
             v2t[vk_key] = links
             if direction:
                 self.data.setdefault("msg_dirs", {})[tg_key] = direction
-            for d in (t2v, v2t):  # ограничиваем рост, удаляя самые старые записи
-                while len(d) > limit:
-                    old_key = next(iter(d))
-                    d.pop(old_key)
+            kinds = self.data.setdefault("msg_content_kinds", {})
+            if content_kind:
+                kinds[tg_key] = content_kind
+            else:
+                kinds.pop(tg_key, None)
+            # Ограничиваем рост, вытесняя самые старые связи. Служебные словари
+            # (dir/kind/реакции) чистим вместе с t2v — иначе их трогает только
+            # unlink_vk и они растут вечно. |v2t| <= |t2v|, поэтому лимита t2v
+            # достаточно и для обратной карты.
+            dirs = self.data.setdefault("msg_dirs", {})
+            reacts = self.data.setdefault("tg_reactions", {})
+            fbs = self.data.setdefault("tg_reaction_fallbacks", {})
+            while len(t2v) > limit:
+                old_tg, (old_peer, old_cmid) = next(iter(t2v.items()))
+                t2v.pop(old_tg)
+                dirs.pop(old_tg, None)
+                kinds.pop(old_tg, None)
+                reacts.pop(old_tg, None)
+                fbs.pop(old_tg, None)
+                vk_key_old = f"{old_peer}:{old_cmid}"
+                remaining = [
+                    link for link in self._normalize_tg_links(v2t.get(vk_key_old))
+                    if f"{link[0]}:{link[1]}" != old_tg
+                ]
+                if remaining:
+                    v2t[vk_key_old] = remaining
+                else:
+                    v2t.pop(vk_key_old, None)
             self._save()
 
     def vk_for_tg(self, tg_chat, tg_msg_id):
@@ -207,6 +232,71 @@ class Store:
             result[int(chat)] = max(result.get(int(chat), 0), int(msg))
         return result
 
+    def tg_message_ids_upto_vk_cmid(
+            self, vk_peer, vk_cmid, direction, content_kind=None):
+        result = {}
+        for key, value in self.data.get("msg_t2v", {}).items():
+            if value[0] != vk_peer or value[1] > vk_cmid:
+                continue
+            if self.data.get("msg_dirs", {}).get(key) != direction:
+                continue
+            if content_kind is not None and self.data.get(
+                    "msg_content_kinds", {}).get(key) != content_kind:
+                continue
+            chat, msg = key.rsplit(":", 1)
+            result.setdefault(int(chat), set()).add(int(msg))
+        return {
+            chat: sorted(msg_ids)
+            for chat, msg_ids in result.items()
+        }
+
+    def tg_message_ids_for_vk_cmid(
+            self, vk_peer, vk_cmid, direction, content_kind=None):
+        result = {}
+        for key, value in self.data.get("msg_t2v", {}).items():
+            if value[0] != vk_peer or value[1] != vk_cmid:
+                continue
+            if self.data.get("msg_dirs", {}).get(key) != direction:
+                continue
+            if content_kind is not None and self.data.get(
+                    "msg_content_kinds", {}).get(key) != content_kind:
+                continue
+            chat, msg = key.rsplit(":", 1)
+            result.setdefault(int(chat), set()).add(int(msg))
+        return {
+            chat: sorted(msg_ids)
+            for chat, msg_ids in result.items()
+        }
+
+    def vk_cmids_for_tg_upto(self, tg_chat, max_id, direction):
+        result = {}
+        for key, value in self.data.get("msg_t2v", {}).items():
+            chat, msg = key.rsplit(":", 1)
+            if chat != str(tg_chat) or int(msg) > max_id:
+                continue
+            if self.data.get("msg_dirs", {}).get(key) != direction:
+                continue
+            result[value[0]] = max(result.get(value[0], 0), int(value[1]))
+        return result
+
+    def vk_links_for_tg_ids(
+            self, msg_ids, direction, tg_chat=None, content_kind=None):
+        wanted = {str(x) for x in msg_ids}
+        result = set()
+        for key, value in self.data.get("msg_t2v", {}).items():
+            chat, msg = key.rsplit(":", 1)
+            if msg not in wanted:
+                continue
+            if tg_chat is not None and chat != str(tg_chat):
+                continue
+            if self.data.get("msg_dirs", {}).get(key) != direction:
+                continue
+            if content_kind is not None and self.data.get(
+                    "msg_content_kinds", {}).get(key) != content_kind:
+                continue
+            result.add((value[0], int(value[1])))
+        return sorted(result)
+
     def has_tg_messages_upto(self, tg_chat, max_id, direction):
         for key in self.data.get("msg_t2v", {}):
             chat, msg = key.rsplit(":", 1)
@@ -225,6 +315,7 @@ class Store:
                 tg_key = f"{chat}:{msg}"
                 self.data.setdefault("msg_t2v", {}).pop(tg_key, None)
                 self.data.setdefault("msg_dirs", {}).pop(tg_key, None)
+                self.data.setdefault("msg_content_kinds", {}).pop(tg_key, None)
                 self.data.setdefault("tg_reactions", {}).pop(tg_key, None)
                 self.data.setdefault("tg_reaction_fallbacks", {}).pop(tg_key, None)
             self._save()
