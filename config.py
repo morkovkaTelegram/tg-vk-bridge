@@ -60,9 +60,18 @@ REACTION_POLL_MESSAGES = int(os.environ.get("REACTION_POLL_MESSAGES", "50"))
 READ_POLL_INTERVAL = float(os.environ.get("READ_POLL_INTERVAL", "3"))
 SYNC_READS = _flag("SYNC_READS", True)
 SYNC_TYPING = _flag("SYNC_TYPING", True)
+SYNC_PINS = _flag("SYNC_PINS", True)
+PIN_POLL_INTERVAL = float(os.environ.get("PIN_POLL_INTERVAL", "5"))
 VK_VIDEO_MAX_MB = int(os.environ.get("VK_VIDEO_MAX_MB", "200"))
+# Как часто доотправлять вложения, не пересланные с первого раза (0 = выключить)
+MEDIA_RETRY_INTERVAL = float(os.environ.get("MEDIA_RETRY_INTERVAL", "60"))
 
 # Белый список диалогов: если задан — обрабатываются ТОЛЬКО эти чаты,
 # если пуст — обрабатываются все (прежнее поведение).
 TG_WHITELIST_IDS, TG_WHITELIST_NAMES = _parse_whitelist(os.environ.get("TG_WHITELIST", ""))
 TG_WHITELIST_ACTIVE = bool(TG_WHITELIST_IDS or TG_WHITELIST_NAMES)
+# Ровно один диалог в whitelist: reply в VK не нужен для маршрутизации —
+# он работает как обычный ответ и синхронизируется с TG (в обе стороны).
+TG_WHITELIST_SINGLE = TG_WHITELIST_ACTIVE and (
+    len(TG_WHITELIST_IDS) + len(TG_WHITELIST_NAMES) == 1
+)

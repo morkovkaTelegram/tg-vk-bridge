@@ -13,6 +13,10 @@ import aiohttp
 API_URL = "https://api.vk.com/method/"
 API_VERSION = "5.199"
 
+# Отказы сервера загрузки, которые не лечатся повтором (тип файла и т.п.).
+# 'wrong_music_file' — VK не принимает аудиофайлы как обычный документ.
+_PERMANENT_UPLOAD_ERRORS = ("wrong_music_file",)
+
 
 class VKError(Exception):
     def __init__(self, message, code=None):
@@ -38,9 +42,10 @@ class VK:
                 return data["response"]
             err = data["error"]
             code = err.get("error_code")
-            # 6 — слишком много запросов, 9 — flood control, 10 — временная
-            # внутренняя ошибка. Особенно заметно на двух медиа подряд.
-            if code in (6, 9, 10) and attempt < 3:
+            # 1 — unknown error, 6 — слишком много запросов, 9 — flood
+            # control, 10 — временная внутренняя ошибка. Особенно заметно
+            # на двух медиа подряд.
+            if code in (1, 6, 9, 10) and attempt < 3:
                 await asyncio.sleep(0.35 * (2 ** attempt))
                 continue
             raise VKError(
@@ -130,6 +135,28 @@ class VK:
             "out_read": conversation.get("out_read"),
         }
 
+    async def pin(self, peer_id: int, cmid: int):
+        return await self.api(
+            "messages.pin", peer_id=peer_id, conversation_message_id=cmid
+        )
+
+    async def unpin(self, peer_id: int):
+        return await self.api("messages.unpin", peer_id=peer_id)
+
+    async def get_pinned_cmid(self, peer_id: int):
+        """cmid закреплённого сообщения диалога (None, если закрепа нет)."""
+        result = await self.api("messages.getConversationsById", peer_ids=peer_id)
+        items = result.get("items") or []
+        if not items:
+            return None
+        conv = items[0]
+        pinned = (
+            conv.get("pinned_message")
+            or (conv.get("chat_settings") or {}).get("pinned_message")
+            or {}
+        )
+        return pinned.get("conversation_message_id") or pinned.get("cmid")
+
     async def set_activity(self, peer_id: int, activity="typing"):
         """Показать владельцу статус набора текста/записи голосового от сообщества."""
         return await self.api(
@@ -162,18 +189,42 @@ class VK:
                 f,
                 filename=filename or os.path.basename(path) or "file",
             )
-            async with self.session.post(url, data=form) as r:
-                return await r.json(content_type=None)
+            try:
+                async with self.session.post(url, data=form) as r:
+                    return await r.json(content_type=None)
+            except (json.JSONDecodeError, aiohttp.ClientError) as e:
+                # пустое/битое тело или обрыв — транзиентно, лечится
+                # повтором всего цикла загрузки в _retry_upload
+                raise VKError(f"upload POST failed: {e!r}")
 
     @staticmethod
     def _require_upload_fields(method: str, data: dict, fields):
-        missing = [field for field in fields if field not in data]
+        # ключ с пустым значением ('', '[]') — это тоже провал загрузки:
+        # saveMessagesPhoto на пустой photo отвечает "photo is undefined"
+        missing = [f for f in fields if data.get(f) in (None, "", "[]", [])]
         if missing:
             raise VKError(
                 f"{method}: upload server response missing {missing}: {data!r}"
             )
 
+    async def _retry_upload(self, once):
+        """Сервер загрузки VK нестабилен: отдаёт {'error': 'unknown error'},
+        пустые поля или битый JSON. Повторяем весь цикл (свежий upload_url,
+        заливка, save) с бэкоффом. Постоянные отказы не ретраим."""
+        for attempt in range(4):
+            try:
+                return await once()
+            except VKError as e:
+                if attempt == 3 or any(
+                        s in str(e) for s in _PERMANENT_UPLOAD_ERRORS):
+                    raise
+                await asyncio.sleep(0.5 * (2 ** attempt))
+
     async def upload_photo(self, peer_id: int, path: str) -> str:
+        return await self._retry_upload(
+            lambda: self._upload_photo_once(peer_id, path))
+
+    async def _upload_photo_once(self, peer_id: int, path: str) -> str:
         srv = await self.api("photos.getMessagesUploadServer", peer_id=peer_id)
         up = await self._upload_file(srv["upload_url"], "photo", path)
         self._require_upload_fields(
@@ -186,11 +237,16 @@ class VK:
         p = saved[0]
         return f"photo{p['owner_id']}_{p['id']}"
 
-    async def upload_doc(self, peer_id: int, path: str, doc_type: str = "doc", title: str = None) -> str:
+    async def upload_doc(self, peer_id: int, path: str, doc_type: str = "doc",
+                         title: str = None, filename: str = None) -> str:
+        return await self._retry_upload(
+            lambda: self._upload_doc_once(peer_id, path, doc_type, title, filename))
+
+    async def _upload_doc_once(self, peer_id, path, doc_type, title, filename) -> str:
         # doc_type: "doc" для файлов/видео, "audio_message" для голосовых
         srv = await self.api("docs.getMessagesUploadServer", peer_id=peer_id, type=doc_type)
-        filename = None
-        if doc_type == "audio_message" and not path.lower().endswith(".ogg"):
+        if filename is None and doc_type == "audio_message" \
+                and not path.lower().endswith(".ogg"):
             filename = "voice.ogg"
         up = await self._upload_file(
             srv["upload_url"], "file", path, filename=filename

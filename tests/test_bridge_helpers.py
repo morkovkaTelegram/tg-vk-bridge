@@ -118,6 +118,22 @@ def _install_bridge_import_stubs():
     tl_types.ReactionEmoji = ReactionEmoji
     tl_types.ReactionCustomEmoji = ReactionCustomEmoji
     tl_types.DocumentAttributeCustomEmoji = DocumentAttributeCustomEmoji
+    tl_types.MessageMediaWebPage = type("MessageMediaWebPage", (), {})
+
+    class UpdatePinnedMessages:
+        def __init__(self, peer=None, messages=None, pinned=True):
+            self.peer = peer
+            self.messages = messages or []
+            self.pinned = pinned
+
+    class UpdatePinnedChannelMessages:
+        def __init__(self, channel_id=None, messages=None, pinned=True):
+            self.channel_id = channel_id
+            self.messages = messages or []
+            self.pinned = pinned
+
+    tl_types.UpdatePinnedMessages = UpdatePinnedMessages
+    tl_types.UpdatePinnedChannelMessages = UpdatePinnedChannelMessages
     tl_types.SendMessageTypingAction = type("SendMessageTypingAction", (), {})
     tl_types.SendMessageRecordAudioAction = type("SendMessageRecordAudioAction", (), {})
     tl_types.SendMessageRecordRoundAction = type("SendMessageRecordRoundAction", (), {})
@@ -175,6 +191,33 @@ class FakeStore:
         self.content_kinds = {(10, 101): "voice"}
         self.reactions = {}
         self.fallbacks = {}
+        self.pending = {}
+        self.sync = {}
+
+    def get_sync_state(self, key, default=None):
+        return self.sync.get(key, default)
+
+    def set_sync_state(self, key, value):
+        self.sync[key] = value
+
+    def token_for_peer(self, peer):
+        return "tok"
+
+    def add_pending_media(self, chat, msg_id):
+        self.pending.setdefault(f"{chat}:{msg_id}", {"attempts": 0})
+
+    def pending_media(self):
+        return dict(self.pending)
+
+    def bump_pending_media(self, key):
+        item = self.pending.get(key)
+        if item is None:
+            return 0
+        item["attempts"] += 1
+        return item["attempts"]
+
+    def remove_pending_media(self, key):
+        self.pending.pop(key, None)
 
     def vk_for_tg(self, chat, msg_id):
         return self.links.get((chat, msg_id))
@@ -264,6 +307,18 @@ class FailingReactionVK:
         self.sent_messages = []
         self.deleted_reactions = []
         self.read_marks = []
+        self.pins = []
+        self.unpins = []
+        self.pinned_cmid = None
+
+    async def pin(self, peer, cmid):
+        self.pins.append((peer, cmid))
+
+    async def unpin(self, peer):
+        self.unpins.append(peer)
+
+    async def get_pinned_cmid(self, peer):
+        return self.pinned_cmid
 
     async def send_reaction(self, peer, cmid, reaction_id):
         self.sent_reactions.append((peer, cmid, reaction_id))
@@ -303,6 +358,18 @@ class FakeTG:
         self.calls = []
         self.read_acks = []
         self.clear_reaction_acks = []
+        self.messages = {}
+        self.pins = []
+        self.unpins = []
+
+    async def get_messages(self, entity, ids=None):
+        return [self.messages.get(i) for i in ids or []]
+
+    async def pin_message(self, entity, msg_id, notify=False):
+        self.pins.append((entity, msg_id))
+
+    async def unpin_message(self, entity, msg_id):
+        self.unpins.append((entity, msg_id))
 
     async def __call__(self, request):
         self.calls.append(request)
@@ -497,6 +564,123 @@ class BridgeHelperTests(unittest.TestCase):
 
         self.assertEqual(fake_tg.clear_reaction_acks, ["entity:10"])
         self.assertEqual(fake_tg.calls, [])
+
+
+class PinSyncTests(unittest.TestCase):
+    def setUp(self):
+        self._old = (bridge.store, bridge.vk, bridge.tg, bridge._tg_entity)
+        self.store = FakeStore()
+        self.vk = FailingReactionVK()
+        self.tg = FakeTG()
+
+        async def entity(chat):
+            return f"entity:{chat}"
+
+        bridge.store = self.store
+        bridge.vk = self.vk
+        bridge.tg = self.tg
+        bridge._tg_entity = entity
+
+    def tearDown(self):
+        (bridge.store, bridge.vk, bridge.tg, bridge._tg_entity) = self._old
+
+    def test_tg_pin_is_synced_to_vk(self):
+        update = types.SimpleNamespace(
+            peer=types.SimpleNamespace(user_id=10), messages=[101], pinned=True,
+        )
+        asyncio.run(bridge.on_tg_pin(update))
+        self.assertEqual(self.vk.pins, [(20, 7)])
+        self.assertEqual(self.store.sync["vk_pinned_cmid"], 7)
+        # повторное событие (эхо нашей же синхронизации VK->TG) — без действий
+        self.vk.pins.clear()
+        asyncio.run(bridge.on_tg_pin(update))
+        self.assertEqual(self.vk.pins, [])
+
+    def test_tg_unpin_is_synced_to_vk(self):
+        self.store.sync["vk_pinned_cmid"] = 7
+        update = types.SimpleNamespace(
+            peer=types.SimpleNamespace(user_id=10), messages=[101], pinned=False,
+        )
+        asyncio.run(bridge.on_tg_pin(update))
+        self.assertEqual(self.vk.unpins, [20])
+        self.assertIsNone(self.store.sync["vk_pinned_cmid"])
+
+    def test_vk_pin_is_synced_to_tg_without_echo(self):
+        self.vk.pinned_cmid = 7
+        asyncio.run(bridge._poll_vk_pin())
+        self.assertEqual(self.tg.pins, [("entity:10", 101)])
+        self.assertEqual(self.store.sync["vk_pinned_cmid"], 7)
+        # состояние не изменилось — второй проход ничего не делает
+        self.tg.pins.clear()
+        asyncio.run(bridge._poll_vk_pin())
+        self.assertEqual(self.tg.pins, [])
+
+    def test_vk_unpin_is_synced_to_tg(self):
+        self.store.sync["vk_pinned_cmid"] = 7
+        self.vk.pinned_cmid = None
+        asyncio.run(bridge._poll_vk_pin())
+        self.assertEqual(self.tg.unpins, [("entity:10", 101)])
+        self.assertIsNone(self.store.sync["vk_pinned_cmid"])
+
+
+class PendingMediaRetryTests(unittest.TestCase):
+    """Очередь доотправки вложений: успех, удалённый исходник, повторный сбой."""
+
+    def setUp(self):
+        self._old = (
+            bridge.store, bridge.vk, bridge.tg, bridge._tg_entity,
+            bridge._download_tg_media, bridge._upload_tg_media_to_vk,
+        )
+        self.store = FakeStore()
+        self.store.pending = {"10:101": {"attempts": 0}}
+        self.vk = FailingReactionVK()
+        self.tg = FakeTG()
+
+        async def entity(chat):
+            return f"entity:{chat}"
+
+        async def download(msg, tmp_dir):
+            return "fake-path"
+
+        async def upload(msg, path):
+            return "photo20_5"
+
+        bridge.store = self.store
+        bridge.vk = self.vk
+        bridge.tg = self.tg
+        bridge._tg_entity = entity
+        bridge._download_tg_media = download
+        bridge._upload_tg_media_to_vk = upload
+
+    def tearDown(self):
+        (bridge.store, bridge.vk, bridge.tg, bridge._tg_entity,
+         bridge._download_tg_media, bridge._upload_tg_media_to_vk) = self._old
+
+    def test_pending_media_is_redelivered_as_reply(self):
+        self.tg.messages = {101: types.SimpleNamespace(media=True)}
+        asyncio.run(bridge._retry_pending_media())
+        self.assertEqual(
+            self.vk.sent_messages,
+            [(20, "📎 вложение (доотправка)  ·  #tok", "photo20_5", 7)],
+        )
+        self.assertEqual(self.store.pending, {})
+
+    def test_deleted_source_message_is_dropped_from_queue(self):
+        self.tg.messages = {}  # в TG сообщение уже удалили
+        asyncio.run(bridge._retry_pending_media())
+        self.assertEqual(self.vk.sent_messages, [])
+        self.assertEqual(self.store.pending, {})
+
+    def test_failed_retry_keeps_item_and_counts_attempt(self):
+        self.tg.messages = {101: types.SimpleNamespace(media=True)}
+
+        async def failing_upload(msg, path):
+            raise bridge.VKError("VK всё ещё лежит")
+
+        bridge._upload_tg_media_to_vk = failing_upload
+        asyncio.run(bridge._retry_pending_media())
+        self.assertEqual(self.vk.sent_messages, [])
+        self.assertEqual(self.store.pending["10:101"]["attempts"], 1)
 
 
 if __name__ == "__main__":

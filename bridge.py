@@ -29,7 +29,8 @@ from telethon.tl.types import (
     SendMessageTypingAction, SendMessageRecordAudioAction,
     SendMessageRecordRoundAction, SendMessageCancelAction,
     UpdateReadMessagesContents, UpdateChannelReadMessagesContents,
-    PeerChannel,
+    PeerChannel, MessageMediaWebPage,
+    UpdatePinnedMessages, UpdatePinnedChannelMessages,
 )
 from telethon.tl.functions.messages import (
     SendReactionRequest, SetTypingRequest, GetUnreadReactionsRequest,
@@ -150,33 +151,48 @@ async def _forward_tg_messages(event, messages):
             text = msg.message or ""
             if text and text not in texts:
                 texts.append(text)
-            if not msg.media:
-                continue
+            if not msg.media or isinstance(msg.media, MessageMediaWebPage):
+                continue  # веб-превью ссылки — не вложение, качать нечего
             # Сбой одного вложения не должен терять остальной альбом и текст.
             # У видеокружков обычно одинаковое имя video.mp4. Отдельная
             # директория на сообщение исключает гонку двух быстрых загрузок.
             try:
                 tmp_dir = tempfile.mkdtemp(prefix=f"tg-{peer}-{msg.id}-")
                 tmp_dirs.append(tmp_dir)
-                tmp_path = await msg.download_media(file=tmp_dir)
-                attachment = (
-                    await _upload_tg_media_to_vk(msg, tmp_path) if tmp_path else None
-                )
+                tmp_path = await _download_tg_media(msg, tmp_dir)
+                attachment = await _upload_tg_media_to_vk(msg, tmp_path)
             except Exception as e:
-                log.warning("TG media (chat=%s msg=%s) не переслано: %s", peer, msg.id, e)
+                log.warning(
+                    "TG media (chat=%s msg=%s) не переслано сразу, кладу в очередь: %s",
+                    peer, msg.id, e,
+                )
                 attachment = None
             if attachment:
                 attachments.append(attachment)
             else:
                 failed += 1
+                store.add_pending_media(peer, msg.id)
 
         body = header + (("\n" + "\n".join(texts)) if texts else "")
         if failed:
-            body += f"\n⚠️ вложений не переслано: {failed}"
+            body += f"\n⚠️ вложений не переслано: {failed} (доотправлю автоматически)"
+        # при whitelist из одного диалога reply в TG становится reply в VK
+        reply_cmid = None
+        if config.TG_WHITELIST_SINGLE:
+            reply_id = next(
+                (m.reply_to_msg_id for m in messages
+                 if getattr(m, "reply_to_msg_id", None)),
+                None,
+            )
+            if reply_id:
+                link = store.vk_for_tg(peer, reply_id)
+                if link:
+                    reply_cmid = link[1]
         mid = await vk.send(
             config.VK_OWNER_ID,
             text=body,
             attachment=",".join(attachments) or None,
+            reply_to_cmid=reply_cmid,
         )
         try:
             cmid = await vk.get_message_cmid(mid)
@@ -261,27 +277,122 @@ async def _allowed_by_whitelist(event) -> bool:
     return False
 
 
-async def _upload_tg_media_to_vk(msg, path: str):
-    peer = config.VK_OWNER_ID
-    try:
-        if msg.photo:
-            return await vk.upload_photo(peer, path)
-        if msg.voice:  # голосовое (ogg/opus) -> голосовое в VK
-            try:
-                return await vk.upload_doc(peer, path, doc_type="audio_message")
-            except Exception as e:
-                log.warning(
-                    "VK voice upload as audio_message failed, retrying as doc: %s",
-                    e,
+async def _download_tg_media(msg, tmp_dir: str) -> str:
+    """Скачать вложение TG с повторами и проверкой, что файл докачан."""
+    expected = getattr(getattr(msg, "file", None), "size", None)
+    last_err = None
+    for attempt in range(3):
+        try:
+            path = await msg.download_media(file=tmp_dir)
+            if not path or not os.path.exists(path):
+                raise RuntimeError("download_media не вернул файл")
+            size = os.path.getsize(path)
+            # для документов TG знает точный размер — расхождение значит,
+            # что файл недокачан и заливать его в VK бессмысленно
+            if size <= 0 or (msg.document and expected and size != expected):
+                raise RuntimeError(
+                    f"скачано {size} байт, ожидалось {expected}"
                 )
-                return await vk.upload_doc(peer, path, doc_type="doc")
-        # видео, кружки, гифки, документы, аудио, стикеры -> документ
+            return path
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                await asyncio.sleep(2 * (2 ** attempt))
+    raise RuntimeError(f"не смог скачать вложение из TG: {last_err}")
+
+
+async def _upload_tg_media_to_vk(msg, path: str) -> str:
+    """Залить скачанное вложение в VK. Бросает исключение при неудаче —
+    вызывающий кладёт вложение в очередь доотправки."""
+    peer = config.VK_OWNER_ID
+    if msg.photo:
+        return await vk.upload_photo(peer, path)
+    if msg.voice:  # голосовое (ogg/opus) -> голосовое в VK
+        try:
+            return await vk.upload_doc(peer, path, doc_type="audio_message")
+        except Exception as e:
+            log.warning(
+                "VK voice upload as audio_message failed, retrying as doc: %s",
+                e,
+            )
+    # видео, кружки, гифки, документы, аудио, стикеры -> документ
+    try:
         return await vk.upload_doc(peer, path, doc_type="doc")
-    except Exception as e:
-        # не только VKError: сервер загрузки может вернуть битый JSON (KeyError)
-        # или оборвать соединение — это не должно ронять пересылку всего альбома.
-        log.warning("VK upload failed: %s", e)
-        return None
+    except VKError as e:
+        if "wrong_music_file" not in str(e):
+            raise
+        # VK не принимает аудиофайлы обычным доком (wrong_music_file).
+        # Маскируем расширение: пусть дойдёт скачиваемым файлом, чем никак.
+        return await vk.upload_doc(
+            peer, path, doc_type="doc",
+            filename=os.path.basename(path) + ".bin",
+        )
+
+
+MEDIA_RETRY_MAX_ATTEMPTS = 720  # ponytail: ~12 часов при интервале 60с
+
+
+async def _retry_pending_media():
+    """Один проход по очереди недоставленных вложений."""
+    for key, item in store.pending_media().items():
+        chat_s, msg_s = key.rsplit(":", 1)
+        chat, msg_id = int(chat_s), int(msg_s)
+        token = store.token_for_peer(chat)
+        link = store.vk_for_tg(chat, msg_id)
+        reply_cmid = link[1] if link else None
+        try:
+            entity = await _tg_entity(chat)
+            msgs = await tg.get_messages(entity, ids=[msg_id])
+            msg = msgs[0] if msgs else None
+            if msg is None or not msg.media:
+                log.info(
+                    "Отложенное вложение %s: исходник удалён или без медиа — снимаю",
+                    key,
+                )
+                store.remove_pending_media(key)
+                continue
+            tmp_dir = tempfile.mkdtemp(prefix=f"tg-retry-{chat}-{msg_id}-")
+            try:
+                path = await _download_tg_media(msg, tmp_dir)
+                attachment = await _upload_tg_media_to_vk(msg, path)
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            await vk.send(
+                config.VK_OWNER_ID,
+                text=f"📎 вложение (доотправка)  ·  #{token}",
+                attachment=attachment,
+                reply_to_cmid=reply_cmid,
+            )
+            store.remove_pending_media(key)
+            log.info("Отложенное вложение %s доотправлено", key)
+        except Exception as e:
+            attempts = store.bump_pending_media(key)
+            log.warning(
+                "Доотправка вложения %s не удалась (попытка %s): %s",
+                key, attempts, e,
+            )
+            if attempts >= MEDIA_RETRY_MAX_ATTEMPTS:
+                store.remove_pending_media(key)
+                try:
+                    await vk.send(
+                        config.VK_OWNER_ID,
+                        text=f"⚠️ вложение из #{token} так и не удалось переслать",
+                        reply_to_cmid=reply_cmid,
+                    )
+                except Exception:
+                    pass
+
+
+async def media_retry_loop():
+    """Доотправка вложений. Очередь в store.json переживает рестарт моста."""
+    if config.MEDIA_RETRY_INTERVAL <= 0:
+        return
+    while True:
+        await asyncio.sleep(config.MEDIA_RETRY_INTERVAL)
+        try:
+            await _retry_pending_media()
+        except Exception as e:
+            log.warning("media retry loop failed: %s", e)
 
 
 # =================== реакции TG -> VK ===================
@@ -549,6 +660,69 @@ async def _sync_tg_content_read_to_vk(msg_ids, tg_chat=None):
         await vk.mark_as_read(vk_peer, up_to_cmid=vk_cmid)
 
 
+# =================== закрепы TG <-> VK ===================
+@tg.on(events.Raw(types=(UpdatePinnedMessages, UpdatePinnedChannelMessages)))
+async def on_tg_pin(update):
+    if not config.SYNC_PINS:
+        return
+    try:
+        if isinstance(update, UpdatePinnedChannelMessages):
+            chat_id = utils.get_peer_id(PeerChannel(update.channel_id))
+        else:
+            chat_id = utils.get_peer_id(update.peer)
+        current = store.get_sync_state("vk_pinned_cmid")
+        for msg_id in update.messages:
+            link = store.vk_for_tg(chat_id, msg_id)
+            if not link:
+                continue
+            vk_peer, vk_cmid = link
+            if update.pinned:
+                if vk_cmid == current:
+                    continue  # этот закреп мы сами синхронизировали из VK
+                await vk.pin(vk_peer, vk_cmid)
+                store.set_sync_state("vk_pinned_cmid", vk_cmid)
+                log.info("TG->VK pin: chat=%s msg=%s -> cmid=%s", chat_id, msg_id, vk_cmid)
+            elif vk_cmid == current:
+                await vk.unpin(vk_peer)
+                store.set_sync_state("vk_pinned_cmid", None)
+                log.info("TG->VK unpin: chat=%s msg=%s", chat_id, msg_id)
+    except Exception as e:
+        log.warning("TG->VK pin sync failed: %s", e)
+
+
+async def _poll_vk_pin():
+    """Синхронизировать закреп VK -> TG (Long Poll не шлёт событие пина в личке)."""
+    current = await vk.get_pinned_cmid(config.VK_OWNER_ID)
+    previous = store.get_sync_state("vk_pinned_cmid")
+    if current == previous:
+        return
+    store.set_sync_state("vk_pinned_cmid", current)
+    if previous:
+        link = store.tg_for_vk(config.VK_OWNER_ID, previous)
+        if link:
+            try:
+                await tg.unpin_message(await _tg_entity(link[0]), link[1])
+            except Exception as e:
+                log.debug("TG unpin failed: %s", e)
+    if current:
+        link = store.tg_for_vk(config.VK_OWNER_ID, current)
+        if link:
+            chat, msg_id = link
+            await tg.pin_message(await _tg_entity(chat), msg_id, notify=False)
+            log.info("VK->TG pin: cmid=%s -> chat=%s msg=%s", current, chat, msg_id)
+
+
+async def pin_poll_loop():
+    if not config.SYNC_PINS or config.PIN_POLL_INTERVAL <= 0:
+        return
+    while True:
+        try:
+            await _poll_vk_pin()
+        except Exception as e:
+            log.warning("VK pin poll failed: %s", e)
+        await asyncio.sleep(config.PIN_POLL_INTERVAL)
+
+
 @tg.on(events.UserUpdate)
 async def on_tg_user_update(event):
     if not config.SYNC_TYPING or not event.action or event.user_id == me_id:
@@ -607,11 +781,20 @@ async def _handle_vk_message(m: dict):
         return
 
     target = None
+    reply_to_tg = None
     reply = m.get("reply_message")
-    if reply and reply.get("text"):
-        match = TOKEN_RE.search(reply["text"])
-        if match:
-            target = store.peer_for_token(match.group(1))
+    if reply:
+        # при whitelist из одного диалога reply не нужен для маршрутизации —
+        # он становится настоящим ответом на связанное сообщение TG
+        r_cmid = reply.get("conversation_message_id") or reply.get("cmid")
+        if config.TG_WHITELIST_SINGLE and r_cmid:
+            link = store.tg_for_vk(_vk_message_peer(m), r_cmid)
+            if link:
+                target, reply_to_tg = link
+        if target is None and reply.get("text"):
+            match = TOKEN_RE.search(reply["text"])
+            if match:
+                target = store.peer_for_token(match.group(1))
     if target is None:
         target = store.get_last_peer()
     if target is None:
@@ -625,9 +808,16 @@ async def _handle_vk_message(m: dict):
 
     text = m.get("text") or ""
     attachments = m.get("attachments", [])
+    att_types = {a.get("type") for a in attachments}
     files, extra = await _download_vk_attachments(attachments)
-    if not any(a.get("type") in ("wall", "link") for a in attachments):
+    # сколько файлов получилось из раскрытия VK-ссылок — для сигнала об успехе
+    expanded_files = (
+        len(files) if att_types and att_types <= {"wall", "link"} else 0
+    )
+    if not att_types & {"wall", "link"}:
+        before = len(files)
         text = await _expand_vk_links(text, files, extra)
+        expanded_files += len(files) - before
     if extra:
         text = (text + "\n" + "\n".join(extra)).strip()
 
@@ -635,9 +825,13 @@ async def _handle_vk_message(m: dict):
     sent_messages = []
     try:
         if files:
-            sent_messages = await _tg_send_files(target, files, text)
+            sent_messages = await _tg_send_files(
+                target, files, text, reply_to=reply_to_tg
+            )
         elif text:
-            sent_messages = [await _tg_send_message(target, text)]
+            sent_messages = [
+                await _tg_send_message(target, text, reply_to=reply_to_tg)
+            ]
     except Exception as e:
         log.exception("VK->TG send failed: %s", e)
         await vk.send(config.VK_OWNER_ID, text=f"⚠️ Не удалось отправить в Telegram: {e}")
@@ -654,6 +848,16 @@ async def _handle_vk_message(m: dict):
                 direction="vk_to_tg",
                 content_kind="voice" if getattr(sent, "voice", False) else None,
             )
+
+    if expanded_files and sent_messages:
+        try:
+            await vk.send(
+                config.VK_OWNER_ID,
+                text=f"✅ ссылка раскрыта и отправлена ({expanded_files} влож.)",
+                reply_to_cmid=cmid,
+            )
+        except Exception as e:
+            log.debug("Сигнал о раскрытии ссылки не отправился: %s", e)
 
 
 async def _handle_vk_edit(obj: dict):
@@ -866,9 +1070,9 @@ async def _tg_entity(target):
         return await tg.get_entity(target)
 
 
-async def _tg_send_message(target, text):
+async def _tg_send_message(target, text, reply_to=None):
     entity = await _tg_entity(target)
-    return await tg.send_message(entity, text)
+    return await tg.send_message(entity, text, reply_to=reply_to)
 
 
 async def _tg_send_file(target, path, kind, caption):
@@ -882,12 +1086,19 @@ async def _tg_send_file(target, path, kind, caption):
     )
 
 
-async def _tg_send_files(target, files, caption):
+async def _tg_send_files(target, files, caption, reply_to=None):
     """Отправить несколько VK-вложений, сохраняя фото/видео как альбом."""
     entity = await _tg_entity(target)
     sent = []
+
+    def take_reply():
+        # reply ставим только на первое отправленное сообщение
+        nonlocal reply_to
+        value, reply_to = reply_to, None
+        return value
+
     if caption and len(caption) > 1000:
-        sent.append(await tg.send_message(entity, caption))
+        sent.append(await tg.send_message(entity, caption, reply_to=take_reply()))
         caption = None
     batch_paths = []
 
@@ -895,14 +1106,17 @@ async def _tg_send_files(target, files, caption):
         nonlocal batch_paths
         if not batch_paths:
             return
+        reply = take_reply()
         if len(batch_paths) == 1:
             result = await tg.send_file(
-                entity, batch_paths[0], caption=first_caption or None
+                entity, batch_paths[0], caption=first_caption or None,
+                reply_to=reply,
             )
             sent.append(result)
         else:
             result = await tg.send_file(
-                entity, batch_paths, caption=first_caption or None
+                entity, batch_paths, caption=first_caption or None,
+                reply_to=reply,
             )
             sent.extend(result if isinstance(result, list) else [result])
         batch_paths = []
@@ -921,6 +1135,7 @@ async def _tg_send_files(target, files, caption):
             voice_note=(kind == "voice"),
             video_note=(kind == "round"),
             caption=caption_pending or None,
+            reply_to=take_reply(),
         )
         sent.append(result)
         caption_pending = None
@@ -1284,6 +1499,8 @@ async def main():
             vk_loop(),
             reaction_poll_loop(),
             read_poll_loop(),
+            media_retry_loop(),
+            pin_poll_loop(),
             tg.run_until_disconnected(),
         )
     finally:

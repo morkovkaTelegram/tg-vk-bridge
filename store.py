@@ -21,6 +21,7 @@ class Store:
             "msg_dirs": {}, "msg_content_kinds": {},
             "tg_reactions": {}, "tg_reaction_fallbacks": {},
             "sync_state": {},
+            "pending_media": {},
         }
         self._load()
 
@@ -319,6 +320,30 @@ class Store:
                 self.data.setdefault("tg_reactions", {}).pop(tg_key, None)
                 self.data.setdefault("tg_reaction_fallbacks", {}).pop(tg_key, None)
             self._save()
+
+    # --------- очередь вложений, не пересланных с первого раза ---------
+    def add_pending_media(self, tg_chat, tg_msg_id):
+        with self._lock:
+            pend = self.data.setdefault("pending_media", {})
+            pend.setdefault(f"{tg_chat}:{tg_msg_id}", {"attempts": 0})
+            self._save()
+
+    def pending_media(self):
+        return dict(self.data.get("pending_media", {}))
+
+    def bump_pending_media(self, key) -> int:
+        with self._lock:
+            item = self.data.setdefault("pending_media", {}).get(key)
+            if item is None:
+                return 0
+            item["attempts"] += 1
+            self._save()
+            return item["attempts"]
+
+    def remove_pending_media(self, key):
+        with self._lock:
+            if self.data.setdefault("pending_media", {}).pop(key, None) is not None:
+                self._save()
 
     def set_last_peer(self, peer):
         with self._lock:
