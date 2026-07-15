@@ -1478,7 +1478,8 @@ async def _download_url(url: str, suffix: str = "", max_bytes: int = MAX_DOWNLOA
 async def main():
     global http, vk, me_id
     http = aiohttp.ClientSession()
-    vk = VK(config.VK_TOKEN, config.VK_GROUP_ID, http)
+    vk = VK(config.VK_TOKEN, config.VK_GROUP_ID, http,
+            user_token=config.VK_USER_TOKEN or None)
 
     await tg.start()
     me = await tg.get_me()

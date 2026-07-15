@@ -25,15 +25,19 @@ class VKError(Exception):
 
 
 class VK:
-    def __init__(self, token: str, group_id: int, session: aiohttp.ClientSession):
+    def __init__(self, token: str, group_id: int, session: aiohttp.ClientSession,
+                 user_token: str = None):
         self.token = token
         self.group_id = int(group_id)
         self.session = session
+        # токен личного аккаунта: только для video.get — сообществу VK не отдаёт
+        # прямые ссылки на видео «только для залогиненных»
+        self.user_token = user_token or None
         self._lp = None  # {"server", "key", "ts"}
 
-    async def api(self, method: str, **params):
+    async def api(self, method: str, _token: str = None, **params):
         params = {k: v for k, v in params.items() if v is not None}
-        params["access_token"] = self.token
+        params["access_token"] = _token or self.token
         params["v"] = API_VERSION
         for attempt in range(4):
             async with self.session.post(API_URL + method, data=params) as r:
@@ -175,7 +179,7 @@ class VK:
         item = f"{owner_id}_{video_id}"
         if access_key:
             item += f"_{access_key}"
-        result = await self.api("video.get", videos=item)
+        result = await self.api("video.get", videos=item, _token=self.user_token)
         items = result.get("items") or []
         return items[0] if items else None
 

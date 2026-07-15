@@ -51,6 +51,9 @@ TG_SESSION = os.environ.get("TG_SESSION", "")  # StringSession, получить
 VK_TOKEN = _require("VK_TOKEN")          # access_token сообщества
 VK_GROUP_ID = int(_require("VK_GROUP_ID"))  # числовой id сообщества
 VK_OWNER_ID = int(_require("VK_OWNER_ID"))  # твой личный VK user id (куда слать и от кого принимать)
+# Опционально: токен личного аккаунта — чтобы скачивать видео,
+# доступные только залогиненным (video.get от твоего имени).
+VK_USER_TOKEN = os.environ.get("VK_USER_TOKEN", "")
 
 # --- Поведение ---
 FORWARD_GROUPS = _flag("FORWARD_GROUPS", False)  # пересылать ли групповые чаты/каналы TG
