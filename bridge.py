@@ -810,9 +810,11 @@ async def _handle_vk_message(m: dict):
     attachments = m.get("attachments", [])
     att_types = {a.get("type") for a in attachments}
     files, extra = await _download_vk_attachments(attachments)
-    # сколько файлов получилось из раскрытия VK-ссылок — для сигнала об успехе
+    # сколько файлов получилось из раскрытия VK-ссылок — для сигнала об успехе.
+    # Пошаренная ссылка на видео приходит вложением type=video (не link),
+    # поэтому video тоже считаем раскрытием: он проходит тот же пайплайн скачивания.
     expanded_files = (
-        len(files) if att_types and att_types <= {"wall", "link"} else 0
+        len(files) if att_types and att_types <= {"wall", "link", "video"} else 0
     )
     if not att_types & {"wall", "link"}:
         before = len(files)
