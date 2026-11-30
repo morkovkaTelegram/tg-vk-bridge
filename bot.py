@@ -4,9 +4,8 @@
 
 - Работает только в указанной группе и (если задан) конкретном топике.
 - Синхронизирует текст, медиа, reply, правки и удаления.
-- SQLite-хранилище связей сообщений.
-- Polling свежих сообщений (5–10 мин) для обнаружения удалений без события TG.
-- Более устойчивая загрузка медиа с ретраями и проверкой размера.
+- SQLite: сообщения + профили (TG / VK / связка).
+- Polling свежих сообщений для удалений; профили для корректных имён.
 """
 from __future__ import annotations
 
@@ -28,6 +27,7 @@ import config
 from store import Store
 from vk_client import VKClient, VKError
 from watch import message_watch_loop
+import profiles
 
 logging.basicConfig(
     level=logging.INFO,
@@ -61,7 +61,7 @@ def _build_tg_header(message: Message) -> str:
         return ""
     parts = [config.HEADER_PREFIX]
     if message.from_user:
-        name = message.from_user.full_name or message.from_user.username or str(message.from_user.id)
+        name = profiles.note_tg_user(message)
         parts.append(name)
     if message.message_thread_id:
         parts.append(f"#{message.message_thread_id}")
@@ -71,8 +71,10 @@ def _build_tg_header(message: Message) -> str:
 def _build_vk_header(vk_msg: dict) -> str:
     if not config.ADD_HEADER:
         return ""
-    from_id = vk_msg.get("from_id") or vk_msg.get("user_id") or "?"
-    return f"{config.VK_HEADER_PREFIX} · id{from_id}"
+    from_id = vk_msg.get("from_id") or vk_msg.get("user_id")
+    if from_id is None:
+        return config.VK_HEADER_PREFIX
+    return f"{config.VK_HEADER_PREFIX} · {profiles.name_for_vk(int(from_id))}"
 
 
 async def _download_tg_file(file_id: str, dest: Path) -> Path:
@@ -339,7 +341,6 @@ async def _delete_pair_from_vk(vk_mid: int) -> bool:
     Command("del", "delete", "удалить"),
 )
 async def cmd_delete(message: Message) -> None:
-    """Удалить сообщение в TG и VK. Ответьте /del на нужное сообщение."""
     if not _topic_ok(message):
         return
     if not config.SYNC_DELETES:
@@ -433,6 +434,9 @@ async def handle_vk_message(event_obj: dict) -> None:
     if store.tg_for_vk(vk_mid):
         return
 
+    fid = msg.get("from_id") or msg.get("user_id")
+    if fid and int(fid) > 0:
+        await profiles.ensure_vk_name(int(fid))
     header = _build_vk_header(msg)
     text = msg.get("text") or ""
     body_parts = []
@@ -564,10 +568,12 @@ async def main() -> None:
 
     os.makedirs(config.DATA_DIR, exist_ok=True)
     store = Store(os.path.join(config.DATA_DIR, "bridge.db"))
+    profiles.setup(store)
 
     bot = Bot(token=config.TG_BOT_TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
+    dp.include_router(profiles.router)
 
     http = aiohttp.ClientSession()
     vk = VKClient(
@@ -575,6 +581,7 @@ async def main() -> None:
         group_id=config.VK_GROUP_ID,
         session=http,
     )
+    profiles.setup(store, vk)
 
     me = await bot.me()
     log.info("Bot @%s (id=%s)", me.username, me.id)
