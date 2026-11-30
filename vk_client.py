@@ -63,7 +63,6 @@ class VKClient:
         reply_to: int | None = None,
         forward_messages: str | None = None,
     ) -> int:
-        """Отправить сообщение. Возвращает message_id."""
         params: dict[str, Any] = {
             "peer_id": peer_id,
             "random_id": random.randint(1, 2**31 - 1),
@@ -109,7 +108,21 @@ class VKClient:
             return None
         return items[0].get("conversation_message_id")
 
-    # ---------- uploads ----------
+    async def delete_message(
+        self,
+        peer_id: int,
+        message_ids: list[int] | int,
+        *,
+        delete_for_all: bool = True,
+    ) -> Any:
+        if isinstance(message_ids, int):
+            message_ids = [message_ids]
+        return await self.api(
+            "messages.delete",
+            peer_id=peer_id,
+            message_ids=",".join(str(x) for x in message_ids),
+            delete_for_all=1 if delete_for_all else 0,
+        )
 
     async def upload_photo(self, peer_id: int, file_path: str) -> str:
         server = await self.api(
@@ -162,15 +175,12 @@ class VKClient:
             file=result["file"],
             title=filename,
         )
-        # docs.save может вернуть {"type": "doc", "doc": {...}} или просто doc
         doc = saved.get("doc") if isinstance(saved, dict) else saved
         if isinstance(saved, dict) and "type" in saved:
             doc = saved.get(saved["type"]) or saved.get("doc")
         if not doc:
             doc = saved
         return f"doc{doc['owner_id']}_{doc['id']}"
-
-    # ---------- Long Poll ----------
 
     async def _init_longpoll(self) -> None:
         data = await self.api(
@@ -185,7 +195,6 @@ class VKClient:
         log.info("VK Long Poll initialized")
 
     async def longpoll_events(self) -> AsyncIterator[dict]:
-        """Бесконечный генератор событий Bot Long Poll."""
         while True:
             try:
                 if not self._lp:
@@ -196,11 +205,12 @@ class VKClient:
                     f"{self._lp['server']}?act=a_check&key={self._lp['key']}"
                     f"&ts={self._lp['ts']}&wait=25"
                 )
-                async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                async with self.session.get(
+                    url, timeout=aiohttp.ClientTimeout(total=35)
+                ) as resp:
                     data = await resp.json(content_type=None)
 
                 if "failed" in data:
-                    # 1 — history outdated, 2 — key expired, 3 — info lost
                     log.warning("Long Poll failed=%s, reinit", data["failed"])
                     self._lp = None
                     continue

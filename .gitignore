@@ -8,6 +8,8 @@ dist/
 build/
 data/
 store.json
+*.db
+bridge.db
 *.session
 .idea/
 .vscode/
