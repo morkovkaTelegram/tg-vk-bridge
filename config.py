@@ -1,10 +1,11 @@
-"""Загрузка конфигурации из переменных окружения / .env."""
+"""Конфигурация из переменных окружения / .env."""
+from __future__ import annotations
+
 import os
 import re
 
 try:
     from dotenv import load_dotenv
-
     load_dotenv()
 except ImportError:
     pass
@@ -15,66 +16,36 @@ def _require(name: str) -> str:
     if not val:
         raise SystemExit(
             f"Не задана переменная окружения {name}. "
-            f"Скопируй .env.example в .env и заполни (см. README)."
+            f"Скопируй .env.example в .env и заполни."
         )
     return val
 
 
 def _flag(name: str, default: bool = False) -> bool:
-    return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
+    return os.environ.get(name, str(default)).strip().lower() in (
+        "1", "true", "yes", "on"
+    )
 
 
-def _parse_whitelist(raw: str):
-    """Разобрать список диалогов в (множество id, множество @username).
-
-    Элементы разделяются запятой/пробелом/точкой с запятой. Поддерживаются:
-    числовые id (123456, -1001234567) и юзернеймы (@user или user).
-    """
-    ids, names = set(), set()
+def _parse_int_list(raw: str) -> set[int]:
+    result = set()
     for part in re.split(r"[,;\s]+", raw.strip()):
-        if not part:
-            continue
-        p = part.lstrip("@")
-        if p.lstrip("-").isdigit():
-            ids.add(int(p))
-        else:
-            names.add(p.lower())
-    return ids, names
+        if part and part.lstrip("-").isdigit():
+            result.add(int(part))
+    return result
 
 
-# --- Telegram (userbot, твой личный аккаунт) ---
-TG_API_ID = int(_require("TG_API_ID"))
-TG_API_HASH = _require("TG_API_HASH")
-TG_SESSION = os.environ.get("TG_SESSION", "")  # StringSession, получить через login.py
+# --- Telegram ---
+TG_BOT_TOKEN = _require("TG_BOT_TOKEN")
+TG_GROUP_ID = int(_require("TG_GROUP_ID"))
+TG_ALLOWED_TOPICS = _parse_int_list(os.environ.get("TG_ALLOWED_TOPICS", ""))
 
-# --- VK (бот-сообщество) ---
-VK_TOKEN = _require("VK_TOKEN")          # access_token сообщества
-VK_GROUP_ID = int(_require("VK_GROUP_ID"))  # числовой id сообщества
-VK_OWNER_ID = int(_require("VK_OWNER_ID"))  # твой личный VK user id (куда слать и от кого принимать)
-# Опционально: токен личного аккаунта — чтобы скачивать видео,
-# доступные только залогиненным (video.get от твоего имени).
-VK_USER_TOKEN = os.environ.get("VK_USER_TOKEN", "")
+# --- VK ---
+VK_TOKEN = _require("VK_TOKEN")
+VK_GROUP_ID = int(_require("VK_GROUP_ID"))
+VK_PEER_ID = int(_require("VK_PEER_ID"))
 
-# --- Поведение ---
-FORWARD_GROUPS = _flag("FORWARD_GROUPS", False)  # пересылать ли групповые чаты/каналы TG
-DATA_DIR = os.environ.get("DATA_DIR", ".")        # где хранить store.json
-REACTION_POLL_INTERVAL = float(os.environ.get("REACTION_POLL_INTERVAL", "10"))
-REACTION_POLL_MESSAGES = int(os.environ.get("REACTION_POLL_MESSAGES", "50"))
-READ_POLL_INTERVAL = float(os.environ.get("READ_POLL_INTERVAL", "3"))
-SYNC_READS = _flag("SYNC_READS", True)
-SYNC_TYPING = _flag("SYNC_TYPING", True)
-SYNC_PINS = _flag("SYNC_PINS", True)
-PIN_POLL_INTERVAL = float(os.environ.get("PIN_POLL_INTERVAL", "5"))
-VK_VIDEO_MAX_MB = int(os.environ.get("VK_VIDEO_MAX_MB", "200"))
-# Как часто доотправлять вложения, не пересланные с первого раза (0 = выключить)
-MEDIA_RETRY_INTERVAL = float(os.environ.get("MEDIA_RETRY_INTERVAL", "60"))
-
-# Белый список диалогов: если задан — обрабатываются ТОЛЬКО эти чаты,
-# если пуст — обрабатываются все (прежнее поведение).
-TG_WHITELIST_IDS, TG_WHITELIST_NAMES = _parse_whitelist(os.environ.get("TG_WHITELIST", ""))
-TG_WHITELIST_ACTIVE = bool(TG_WHITELIST_IDS or TG_WHITELIST_NAMES)
-# Ровно один диалог в whitelist: reply в VK не нужен для маршрутизации —
-# он работает как обычный ответ и синхронизируется с TG (в обе стороны).
-TG_WHITELIST_SINGLE = TG_WHITELIST_ACTIVE and (
-    len(TG_WHITELIST_IDS) + len(TG_WHITELIST_NAMES) == 1
-)
+# --- Behaviour ---
+ADD_HEADER = _flag("ADD_HEADER", True)
+HEADER_PREFIX = os.environ.get("HEADER_PREFIX", "🔵 TG")
+DATA_DIR = os.environ.get("DATA_DIR", ".")

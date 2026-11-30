@@ -1,6 +1,3 @@
-telethon>=1.36,<2
+aiogram>=3.13,<4
 aiohttp>=3.9
 python-dotenv>=1.0
-# optional, ускоряет шифрование Telethon (можно убрать, если не ставится):
-cryptg>=0.4
-yt-dlp>=2025.1
