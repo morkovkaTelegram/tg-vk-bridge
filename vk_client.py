@@ -108,6 +108,18 @@ class VKClient:
             return None
         return items[0].get("conversation_message_id")
 
+    async def get_users(self, user_ids: list[int] | int) -> list[dict]:
+        if isinstance(user_ids, int):
+            user_ids = [user_ids]
+        if not user_ids:
+            return []
+        r = await self.api(
+            "users.get",
+            user_ids=",".join(str(abs(int(x))) for x in user_ids),
+            fields="screen_name",
+        )
+        return r if isinstance(r, list) else []
+
     async def delete_message(
         self,
         peer_id: int,
