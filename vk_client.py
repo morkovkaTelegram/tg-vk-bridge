@@ -1,10 +1,10 @@
-"""Минимальный асинхронный клиент VK API (community / user token)."""
+"""Асинхронный клиент VK API + Bot Long Poll."""
 from __future__ import annotations
 
 import asyncio
 import logging
 import random
-from typing import Any
+from typing import Any, AsyncIterator
 
 import aiohttp
 
@@ -30,6 +30,7 @@ class VKClient:
         self.token = token
         self.group_id = abs(int(group_id))
         self.session = session
+        self._lp: dict | None = None
 
     async def api(self, method: str, **params: Any) -> Any:
         params = {k: v for k, v in params.items() if v is not None}
@@ -45,7 +46,6 @@ class VKClient:
 
             err = data["error"]
             code = err.get("error_code")
-            # 1 unknown, 6 too many requests, 9 flood, 10 internal
             if code in (1, 6, 9, 10) and attempt < 3:
                 await asyncio.sleep(0.4 * (2 ** attempt))
                 continue
@@ -61,6 +61,7 @@ class VKClient:
         text: str | None = None,
         attachment: str | None = None,
         reply_to: int | None = None,
+        forward_messages: str | None = None,
     ) -> int:
         """Отправить сообщение. Возвращает message_id."""
         params: dict[str, Any] = {
@@ -73,11 +74,44 @@ class VKClient:
             params["attachment"] = attachment
         if reply_to is not None:
             params["reply_to"] = reply_to
+        if forward_messages:
+            params["forward_messages"] = forward_messages
 
         return await self.api("messages.send", **params)
 
+    async def edit_message(
+        self,
+        peer_id: int,
+        message_id: int,
+        text: str,
+    ) -> Any:
+        return await self.api(
+            "messages.edit",
+            peer_id=peer_id,
+            message_id=message_id,
+            message=text,
+            keep_forward_messages=1,
+            keep_snippets=1,
+        )
+
+    async def get_by_id(self, message_ids: list[int]) -> list[dict]:
+        if not message_ids:
+            return []
+        r = await self.api(
+            "messages.getById",
+            message_ids=",".join(str(x) for x in message_ids),
+        )
+        return r.get("items") or []
+
+    async def get_cmid(self, message_id: int) -> int | None:
+        items = await self.get_by_id([message_id])
+        if not items:
+            return None
+        return items[0].get("conversation_message_id")
+
+    # ---------- uploads ----------
+
     async def upload_photo(self, peer_id: int, file_path: str) -> str:
-        """Загрузить фото и вернуть attachment-строку."""
         server = await self.api(
             "photos.getMessagesUploadServer",
             peer_id=peer_id,
@@ -99,26 +133,85 @@ class VKClient:
         photo = saved[0]
         return f"photo{photo['owner_id']}_{photo['id']}"
 
-    async def upload_doc(self, peer_id: int, file_path: str, title: str | None = None) -> str:
-        """Загрузить документ и вернуть attachment-строку."""
+    async def upload_doc(
+        self,
+        peer_id: int,
+        file_path: str,
+        title: str | None = None,
+        doc_type: str = "doc",
+    ) -> str:
         server = await self.api(
             "docs.getMessagesUploadServer",
-            type="doc",
+            type=doc_type,
             peer_id=peer_id,
         )
         upload_url = server["upload_url"]
-
         filename = title or file_path.rsplit("/", 1)[-1]
+
         with open(file_path, "rb") as f:
             form = aiohttp.FormData()
             form.add_field("file", f, filename=filename)
             async with self.session.post(upload_url, data=form) as resp:
                 result = await resp.json(content_type=None)
 
+        if "error" in result:
+            raise VKError(f"upload error: {result['error']}")
+
         saved = await self.api(
             "docs.save",
             file=result["file"],
             title=filename,
         )
-        doc = saved["doc"]
+        # docs.save может вернуть {"type": "doc", "doc": {...}} или просто doc
+        doc = saved.get("doc") if isinstance(saved, dict) else saved
+        if isinstance(saved, dict) and "type" in saved:
+            doc = saved.get(saved["type"]) or saved.get("doc")
+        if not doc:
+            doc = saved
         return f"doc{doc['owner_id']}_{doc['id']}"
+
+    # ---------- Long Poll ----------
+
+    async def _init_longpoll(self) -> None:
+        data = await self.api(
+            "groups.getLongPollServer",
+            group_id=self.group_id,
+        )
+        self._lp = {
+            "server": data["server"],
+            "key": data["key"],
+            "ts": data["ts"],
+        }
+        log.info("VK Long Poll initialized")
+
+    async def longpoll_events(self) -> AsyncIterator[dict]:
+        """Бесконечный генератор событий Bot Long Poll."""
+        while True:
+            try:
+                if not self._lp:
+                    await self._init_longpoll()
+
+                assert self._lp is not None
+                url = (
+                    f"{self._lp['server']}?act=a_check&key={self._lp['key']}"
+                    f"&ts={self._lp['ts']}&wait=25"
+                )
+                async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                    data = await resp.json(content_type=None)
+
+                if "failed" in data:
+                    # 1 — history outdated, 2 — key expired, 3 — info lost
+                    log.warning("Long Poll failed=%s, reinit", data["failed"])
+                    self._lp = None
+                    continue
+
+                self._lp["ts"] = data["ts"]
+                for event in data.get("updates") or []:
+                    yield event
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("Long Poll error: %s, retry in 3s", e)
+                self._lp = None
+                await asyncio.sleep(3)

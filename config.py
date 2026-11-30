@@ -27,18 +27,20 @@ def _flag(name: str, default: bool = False) -> bool:
     )
 
 
-def _parse_int_list(raw: str) -> set[int]:
-    result = set()
-    for part in re.split(r"[,;\s]+", raw.strip()):
-        if part and part.lstrip("-").isdigit():
-            result.add(int(part))
-    return result
+def _optional_int(name: str) -> int | None:
+    val = os.environ.get(name, "").strip()
+    if not val:
+        return None
+    return int(val)
 
 
 # --- Telegram ---
 TG_BOT_TOKEN = _require("TG_BOT_TOKEN")
 TG_GROUP_ID = int(_require("TG_GROUP_ID"))
-TG_ALLOWED_TOPICS = _parse_int_list(os.environ.get("TG_ALLOWED_TOPICS", ""))
+
+# Конкретный топик (message_thread_id). Если задан — бот работает ТОЛЬКО в нём.
+# Если не задан — обрабатываются все топики (старое поведение).
+TG_TOPIC_ID = _optional_int("TG_TOPIC_ID")
 
 # --- VK ---
 VK_TOKEN = _require("VK_TOKEN")
@@ -48,4 +50,14 @@ VK_PEER_ID = int(_require("VK_PEER_ID"))
 # --- Behaviour ---
 ADD_HEADER = _flag("ADD_HEADER", True)
 HEADER_PREFIX = os.environ.get("HEADER_PREFIX", "🔵 TG")
+VK_HEADER_PREFIX = os.environ.get("VK_HEADER_PREFIX", "🟣 VK")
+
+# Синхронизация
+SYNC_EDITS = _flag("SYNC_EDITS", True)
+SYNC_REPLIES = _flag("SYNC_REPLIES", True)
+
+# Медиа
+MAX_MEDIA_MB = int(os.environ.get("MAX_MEDIA_MB", "48"))  # лимит Telegram Bot API ~50 МБ
+MEDIA_RETRIES = int(os.environ.get("MEDIA_RETRIES", "3"))
+
 DATA_DIR = os.environ.get("DATA_DIR", ".")
