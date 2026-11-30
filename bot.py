@@ -5,6 +5,7 @@
 - Работает только в указанной группе и (если задан) конкретном топике.
 - Синхронизирует текст, медиа, reply, правки и удаления.
 - SQLite-хранилище связей сообщений.
+- Polling свежих сообщений (5–10 мин) для обнаружения удалений без события TG.
 - Более устойчивая загрузка медиа с ретраями и проверкой размера.
 """
 from __future__ import annotations
@@ -557,6 +558,79 @@ async def on_bot_added(event: ChatMemberUpdated) -> None:
         log.warning("This is not the target group (%s)", config.TG_GROUP_ID)
 
 
+async def _tg_message_exists(tg_msg_id: int, chat_id: int | None = None) -> bool:
+    """Проверить, что сообщение ещё есть в чате (copy + сразу удалить копию)."""
+    chat_id = chat_id or config.TG_GROUP_ID
+    try:
+        kwargs = {
+            "chat_id": chat_id,
+            "from_chat_id": chat_id,
+            "message_id": tg_msg_id,
+            "disable_notification": True,
+        }
+        if config.TG_TOPIC_ID is not None:
+            kwargs["message_thread_id"] = config.TG_TOPIC_ID
+        copied = await bot.copy_message(**kwargs)
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=copied.message_id)
+        except Exception:
+            pass
+        return True
+    except TelegramBadRequest as e:
+        err = (getattr(e, "message", None) or str(e)).lower()
+        if (
+            "message to copy not found" in err
+            or "message not found" in err
+            or "message can't be copied" in err
+        ):
+            return False
+        log.debug("watch check ambiguous for tg=%s: %s", tg_msg_id, e)
+        return True
+    except Exception as e:
+        log.debug("watch check error tg=%s: %s", tg_msg_id, e)
+        return True
+
+
+async def message_watch_loop() -> None:
+    """
+    Первые MESSAGE_WATCH_MINUTES минут после появления связи
+    периодически проверяем, не удалили ли сообщение в TG.
+    Если удалили — синхронизируем удаление в VK.
+    """
+    if not config.SYNC_DELETES or config.MESSAGE_WATCH_MINUTES <= 0:
+        log.info("Message watch disabled")
+        return
+    interval = max(10.0, config.MESSAGE_WATCH_INTERVAL)
+    log.info(
+        "Message watch started: window=%s min, interval=%ss",
+        config.MESSAGE_WATCH_MINUTES,
+        interval,
+    )
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            recent = store.list_recent_for_watch(config.MESSAGE_WATCH_MINUTES)
+            if not recent:
+                continue
+            for row in recent:
+                tg_id = row["tg_msg_id"]
+                chat_id = row["tg_chat_id"] or config.TG_GROUP_ID
+                exists = await _tg_message_exists(tg_id, chat_id)
+                if exists:
+                    continue
+                log.info(
+                    "Watch: TG message %s gone (created %s) → delete on VK",
+                    tg_id,
+                    row.get("created_at"),
+                )
+                await _delete_pair_from_tg(tg_id)
+                await asyncio.sleep(0.35)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("message_watch_loop error")
+
+
 async def main() -> None:
     global bot, vk, http, store
 
@@ -583,14 +657,17 @@ async def main() -> None:
     await bot.delete_webhook(drop_pending_updates=True)
 
     lp_task = asyncio.create_task(vk_longpoll_loop())
+    watch_task = asyncio.create_task(message_watch_loop())
     try:
         await dp.start_polling(bot)
     finally:
         lp_task.cancel()
-        try:
-            await lp_task
-        except asyncio.CancelledError:
-            pass
+        watch_task.cancel()
+        for t in (lp_task, watch_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
         await http.close()
         await bot.session.close()
 
