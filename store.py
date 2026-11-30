@@ -162,3 +162,17 @@ class Store:
         with self._db() as conn:
             total = conn.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
             return {"messages": total}
+
+    def list_recent_for_watch(self, minutes: float) -> list[dict]:
+        """Сообщения не старше N минут (для polling удаления в TG)."""
+        with self._db() as conn:
+            rows = conn.execute(
+                """
+                SELECT tg_msg_id, tg_chat_id, tg_topic_id, vk_mid, vk_peer_id, created_at
+                FROM messages
+                WHERE created_at >= datetime('now', ?)
+                ORDER BY created_at DESC
+                """,
+                (f"-{minutes} minutes",),
+            ).fetchall()
+            return [dict(r) for r in rows]

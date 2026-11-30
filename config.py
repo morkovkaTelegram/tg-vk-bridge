@@ -62,3 +62,7 @@ MAX_MEDIA_MB = int(os.environ.get("MAX_MEDIA_MB", "48"))  # лимит Telegram 
 MEDIA_RETRIES = int(os.environ.get("MEDIA_RETRIES", "3"))
 
 DATA_DIR = os.environ.get("DATA_DIR", ".")
+
+# Отслеживание удалений без события TG (polling свежих сообщений)
+MESSAGE_WATCH_MINUTES = float(os.environ.get("MESSAGE_WATCH_MINUTES", "10"))
+MESSAGE_WATCH_INTERVAL = float(os.environ.get("MESSAGE_WATCH_INTERVAL", "30"))
