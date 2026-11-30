@@ -55,6 +55,7 @@ VK_HEADER_PREFIX = os.environ.get("VK_HEADER_PREFIX", "🟣 VK")
 # Синхронизация
 SYNC_EDITS = _flag("SYNC_EDITS", True)
 SYNC_REPLIES = _flag("SYNC_REPLIES", True)
+SYNC_DELETES = _flag("SYNC_DELETES", True)
 
 # Медиа
 MAX_MEDIA_MB = int(os.environ.get("MAX_MEDIA_MB", "48"))  # лимит Telegram Bot API ~50 МБ
